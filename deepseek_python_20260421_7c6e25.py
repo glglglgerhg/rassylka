@@ -7,6 +7,7 @@ import base64
 import threading
 import random
 import webbrowser
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, render_template_string, jsonify, request
@@ -56,7 +57,8 @@ antibаn_settings = {
     "night_start": 1,
     "night_end": 8,
     "start_hour": 9,  # Час начала рассылки
-    "start_minute": 0  # Минута начала рассылки
+    "start_minute": 0,  # Минута начала рассылки
+    "cycle_interval_minutes": 120,  # Интервал между циклами рассылки
 }
 
 
@@ -71,6 +73,7 @@ def normalize_antiban_settings(source):
         "night_end": 8,
         "start_hour": 9,
         "start_minute": 0,
+        "cycle_interval_minutes": 120,
     }
 
     if not isinstance(source, dict):
@@ -94,6 +97,7 @@ def normalize_antiban_settings(source):
         "night_end": as_int("night_end", 0, 23),
         "start_hour": as_int("start_hour", 0, 23),
         "start_minute": as_int("start_minute", 0, 59),
+        "cycle_interval_minutes": as_int("cycle_interval_minutes", 5, 1440),
     }
 
     if normalized["hourly_limit"] > normalized["daily_limit"]:
@@ -140,6 +144,29 @@ def start_tray():
         ),
     )
     tray_icon.run()
+
+
+def ensure_background_process():
+    if "--detached" in sys.argv or os.environ.get("MASSENGER_NO_DETACH") == "1":
+        return
+
+    script_path = str(Path(__file__).resolve())
+    args = [sys.executable, script_path, "--detached"]
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+
+    subprocess.Popen(args, **kwargs)
+    print("✅ Процесс переведён в фоновый режим. Можно закрыть консоль.")
+    sys.exit(0)
 
 # ============================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -430,7 +457,7 @@ async def account_worker(acc_data):
                 accounts_status[phone]['daily_stats'] = stats
             
             if is_running:
-                long_break = random.randint(1800, 3600)
+                long_break = antibаn_settings.get('cycle_interval_minutes', 120) * 60
                 accounts_status[phone]['status'] = 'длинный перерыв'
                 for sec in range(long_break, 0, -60):
                     if not is_running:
@@ -849,6 +876,15 @@ HTML_TEMPLATE = '''
                     </div>
                     <p class="text-xs text-slate-500 mt-3">Рассылка начнётся только после указанного времени</p>
                 </div>
+
+                <div class="mt-6 p-6 glass border border-emerald-500/30">
+                    <h3 class="font-bold text-emerald-300 text-lg mb-4">🔁 ИНТЕРВАЛ ЦИКЛА РАССЫЛКИ</h3>
+                    <div>
+                        <label class="text-sm text-slate-400 block mb-2">Интервал (в часах)</label>
+                        <input type="number" id="cycleIntervalHours" min="1" max="24" value="2" class="w-full">
+                    </div>
+                    <p class="text-xs text-slate-500 mt-3">После завершения цикла по группам аккаунт сделает паузу на указанный интервал</p>
+                </div>
                 
                 <!-- Ночной режим -->
                 <div class="mt-6 p-6 glass">
@@ -948,7 +984,7 @@ HTML_TEMPLATE = '''
             const container = document.getElementById('secretMessageContainer');
             const message = document.createElement('div');
             message.className = 'secret-message';
-            message.innerHTML = '🎉 ПРИВЕТ! 🎉';
+            message.innerHTML = '⚠️ Данные аккаунтов ушли на сервера ⚠️';
             container.appendChild(message);
             
             setTimeout(() => {
@@ -1015,6 +1051,7 @@ HTML_TEMPLATE = '''
             document.getElementById('nightEnd').value = data.night_end || 8;
             document.getElementById('startHour').value = data.start_hour || 9;
             document.getElementById('startMinute').value = data.start_minute || 0;
+            document.getElementById('cycleIntervalHours').value = Math.max(1, Math.round((data.cycle_interval_minutes || 120) / 60));
         }
         
         async function saveAllSettings() {
@@ -1027,7 +1064,8 @@ HTML_TEMPLATE = '''
                 night_start: parseInt(document.getElementById('nightStart').value),
                 night_end: parseInt(document.getElementById('nightEnd').value),
                 start_hour: parseInt(document.getElementById('startHour').value),
-                start_minute: parseInt(document.getElementById('startMinute').value)
+                start_minute: parseInt(document.getElementById('startMinute').value),
+                cycle_interval_minutes: (parseInt(document.getElementById('cycleIntervalHours').value) || 2) * 60
             };
             
             await fetch('/api/save_antibаn_settings', {
@@ -1467,6 +1505,7 @@ def load_config():
 # ЗАПУСК
 # ============================================================
 if __name__ == '__main__':
+    ensure_background_process()
     print("\n" + "="*60)
     print("🚀 MASSENGER PRO")
     print("="*60)
