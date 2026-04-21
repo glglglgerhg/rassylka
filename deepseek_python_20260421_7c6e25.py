@@ -10,6 +10,8 @@ import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, render_template_string, jsonify, request
+import pystray
+from PIL import Image, ImageDraw
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
@@ -35,6 +37,8 @@ accounts_status = {}
 is_running = False
 loop = asyncio.new_event_loop()
 setup_sessions = {}
+tray_icon = None
+TRAY_TOOLTIP = "Massenger PRO"
 
 # Глобальные API настройки
 global_api_settings = {
@@ -54,6 +58,88 @@ antibаn_settings = {
     "start_hour": 9,  # Час начала рассылки
     "start_minute": 0  # Минута начала рассылки
 }
+
+
+def normalize_antiban_settings(source):
+    defaults = {
+        "daily_limit": 50,
+        "hourly_limit": 10,
+        "min_delay": 120,
+        "max_delay": 360,
+        "night_mode": True,
+        "night_start": 1,
+        "night_end": 8,
+        "start_hour": 9,
+        "start_minute": 0,
+    }
+
+    if not isinstance(source, dict):
+        source = {}
+
+    def as_int(key, min_value, max_value):
+        raw = source.get(key, defaults[key])
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = defaults[key]
+        return max(min_value, min(max_value, value))
+
+    normalized = {
+        "daily_limit": as_int("daily_limit", 1, 10000),
+        "hourly_limit": as_int("hourly_limit", 1, 5000),
+        "min_delay": as_int("min_delay", 1, 86400),
+        "max_delay": as_int("max_delay", 1, 86400),
+        "night_mode": bool(source.get("night_mode", defaults["night_mode"])),
+        "night_start": as_int("night_start", 0, 23),
+        "night_end": as_int("night_end", 0, 23),
+        "start_hour": as_int("start_hour", 0, 23),
+        "start_minute": as_int("start_minute", 0, 59),
+    }
+
+    if normalized["hourly_limit"] > normalized["daily_limit"]:
+        normalized["hourly_limit"] = normalized["daily_limit"]
+
+    if normalized["min_delay"] > normalized["max_delay"]:
+        normalized["min_delay"], normalized["max_delay"] = normalized["max_delay"], normalized["min_delay"]
+
+    return normalized
+
+
+def create_tray_image():
+    image = Image.new('RGB', (64, 64), color=(30, 27, 75))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((6, 6, 58, 58), radius=12, fill=(99, 102, 241))
+    draw.text((19, 20), "M", fill=(255, 255, 255))
+    return image
+
+
+def start_tray():
+    global tray_icon
+
+    def open_ui(_icon=None, _item=None):
+        webbrowser.open(f'http://127.0.0.1:{WEB_PORT}')
+
+    def toggle_system(_icon=None, _item=None):
+        global is_running
+        is_running = not is_running
+        write_log(f"[TRAY] {'Запуск' if is_running else 'Пауза'} через трей")
+
+    def quit_app(icon, _item):
+        write_log("[TRAY] Завершение приложения")
+        icon.stop()
+        os._exit(0)
+
+    tray_icon = pystray.Icon(
+        "massenger_pro",
+        create_tray_image(),
+        TRAY_TOOLTIP,
+        menu=pystray.Menu(
+            pystray.MenuItem("Открыть интерфейс", open_ui, default=True),
+            pystray.MenuItem("Старт/Пауза рассылки", toggle_system),
+            pystray.MenuItem("Выход", quit_app),
+        ),
+    )
+    tray_icon.run()
 
 # ============================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -108,7 +194,7 @@ def load_antibаn_settings():
         try:
             with open(ANTIBAN_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 loaded = json.load(f)
-                antibаn_settings.update(loaded)
+                antibаn_settings.update(normalize_antiban_settings(loaded))
         except:
             pass
 
@@ -172,8 +258,14 @@ class SmartAntiBan:
         # Проверка ночного режима
         if antibаn_settings['night_mode']:
             current_hour = now.hour
-            if antibаn_settings['night_start'] <= current_hour < antibаn_settings['night_end']:
-                return False, f"Ночной режим до {antibаn_settings['night_end']}:00"
+            night_start = antibаn_settings['night_start']
+            night_end = antibаn_settings['night_end']
+            if night_start <= night_end:
+                in_night = night_start <= current_hour < night_end
+            else:
+                in_night = current_hour >= night_start or current_hour < night_end
+            if in_night:
+                return False, f"Ночной режим до {night_end}:00"
         
         return True, "OK"
     
@@ -515,10 +607,11 @@ HTML_TEMPLATE = '''
 </head>
 <body class="p-4 md:p-8">
     <div id="secretMessageContainer"></div>
+    <div id="toastContainer" class="fixed right-4 top-4 z-[9999] space-y-2"></div>
     
     <div class="max-w-7xl mx-auto">
         <!-- Шапка -->
-        <header class="flex flex-col lg:flex-row justify-between items-center mb-8 gap-4">
+        <header class="flex flex-col lg:flex-row justify-between items-center mb-8 gap-4 sticky top-2 z-20 glass p-4">
             <div class="flex items-center gap-4">
                 <h1 class="text-4xl font-extrabold tracking-tighter">
                     <span class="bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">
@@ -529,6 +622,9 @@ HTML_TEMPLATE = '''
                 <div class="flex gap-2">
                     <span class="px-3 py-1 bg-green-500/20 text-green-400 text-xs rounded-full font-bold border border-green-500/30">
                         АНТИ-БАН АКТИВЕН
+                    </span>
+                    <span class="px-3 py-1 bg-indigo-500/20 text-indigo-300 text-xs rounded-full font-bold border border-indigo-500/30">
+                        UX MODE
                     </span>
                 </div>
             </div>
@@ -544,6 +640,10 @@ HTML_TEMPLATE = '''
                 <button onclick="saveAllSettings()" class="glass px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2 hover:bg-white/10">
                     <i data-lucide="save"></i>
                     СОХРАНИТЬ
+                </button>
+                <button onclick="openFromTrayHint()" class="glass px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2 hover:bg-white/10">
+                    <i data-lucide="monitor-up"></i>
+                    В ТРЕЙ
                 </button>
             </div>
         </header>
@@ -828,6 +928,20 @@ HTML_TEMPLATE = '''
 
     <script>
         let isRunning = false;
+
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toastContainer');
+            const toast = document.createElement('div');
+            const color = type === 'error' ? 'from-rose-500 to-orange-500' : 'from-emerald-500 to-green-500';
+            toast.className = `bg-gradient-to-r ${color} text-white px-4 py-3 rounded-xl shadow-xl text-sm font-semibold`;
+            toast.textContent = message;
+            container.appendChild(toast);
+            setTimeout(() => toast.remove(), 2600);
+        }
+
+        function openFromTrayHint() {
+            showToast('Приложение уже работает с поддержкой системного трея 🚀');
+        }
         
         // Секретная функция
         function secretFunction() {
@@ -933,7 +1047,7 @@ HTML_TEMPLATE = '''
                 body: JSON.stringify(configData)
             });
             
-            alert('✅ Настройки сохранены!');
+            showToast('✅ Настройки сохранены!');
         }
         
         async function toggleSystem() {
@@ -1053,7 +1167,7 @@ HTML_TEMPLATE = '''
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({content: document.getElementById('blacklistInput').value})
             });
-            alert('✅ Чёрный список обновлён!');
+            showToast('✅ Чёрный список обновлён!');
         }
         
         async function loadAccountsList() {
@@ -1119,13 +1233,13 @@ HTML_TEMPLATE = '''
             const data = await res.json();
             
             if (data.success) {
-                alert('✅ Аккаунт добавлен!');
+                showToast('✅ Аккаунт добавлен!');
                 document.getElementById('phoneInput').value = '';
                 document.getElementById('codeInput').value = '';
                 document.getElementById('passwordInput').value = '';
                 switchTab('accounts');
             } else {
-                alert('❌ Ошибка: ' + data.error);
+                showToast('❌ Ошибка: ' + data.error, 'error');
             }
         }
         
@@ -1161,7 +1275,8 @@ def api_status():
 @app.route('/api/control', methods=['POST'])
 def api_control():
     global is_running
-    is_running = request.json.get('active', False)
+    payload = request.get_json(silent=True) or {}
+    is_running = bool(payload.get('active', False))
     write_log(f"[SYSTEM] {'Запущена' if is_running else 'Остановлена'}")
     return jsonify({'status': 'ok'})
 
@@ -1207,10 +1322,11 @@ def api_get_antibаn_settings():
 @app.route('/api/save_antibаn_settings', methods=['POST'])
 def api_save_antibаn_settings():
     global antibаn_settings
-    antibаn_settings.update(request.json)
+    payload = request.get_json(silent=True) or {}
+    antibаn_settings.update(normalize_antiban_settings(payload))
     save_antibаn_settings()
     write_log("[ANTIBAN] Настройки обновлены")
-    return jsonify({'status': 'ok'})
+    return jsonify({'status': 'ok', 'settings': antibаn_settings})
 
 @app.route('/api/get_global_api')
 def api_get_global_api():
@@ -1363,12 +1479,14 @@ if __name__ == '__main__':
         print(f"✅ Загружено аккаунтов: {len(config.get('accounts', []))}")
         
         threading.Thread(target=lambda: (asyncio.set_event_loop(loop), loop.run_forever()), daemon=True).start()
+        threading.Thread(target=start_tray, daemon=True).start()
         
         for acc in config.get('accounts', []):
             asyncio.run_coroutine_threadsafe(account_worker(acc), loop)
             print(f"  📱 {acc.get('phone')}")
         
         print(f"\n🌐 http://127.0.0.1:{WEB_PORT}")
+        print("🧩 Приложение можно свернуть в системный трей")
         webbrowser.open(f'http://127.0.0.1:{WEB_PORT}')
         
         app.run(host='127.0.0.1', port=WEB_PORT, debug=False, use_reloader=False)
@@ -1379,6 +1497,8 @@ if __name__ == '__main__':
         config = {'accounts': [], 'message': '', 'min_members': 0}
         
         threading.Thread(target=lambda: (asyncio.set_event_loop(loop), loop.run_forever()), daemon=True).start()
+        threading.Thread(target=start_tray, daemon=True).start()
         
+        print("🧩 После запуска доступно управление через системный трей")
         webbrowser.open(f'http://127.0.0.1:{WEB_PORT}')
         app.run(host='127.0.0.1', port=WEB_PORT, debug=False, use_reloader=False)
